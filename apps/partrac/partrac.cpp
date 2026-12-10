@@ -71,11 +71,15 @@ static int run(int argc, char* argv[])
   // diffusive noise leave them alone; checkpointed, so a restart goes on with
   // them (an older checkpoint has none: seeded afresh)
   std::mt19937 filter_gen = stream_generator(prm, 1);
-  if (filter && restarting)
+  // cross_filter draws from the same generator
+  const bool cross_filter = prm.get<bool>("cross_filter");
+  if ((filter || cross_filter) && restarting)
     read_generator(run.out.checkpoints + "checkpoint.h5", "filter_rng", filter_gen);
   const bool crossing = crossings_on(prm);
   if (crossing && !mesh.faces.empty())
     partrac::fail("cross_intv records strips and particles; a sheet is not supported");
+  if (cross_filter && mesh.edges.empty())
+    partrac::fail("cross_filter thins a strip's edges: there are none");
   if (crossing && prm.get<std::string>("cross_origin") == "start" && !mesh.edges.empty())
     partrac::fail("cross_origin=start follows points and line elements: a strip's new nodes have no start of "
                   "their own");
@@ -126,7 +130,8 @@ static int run(int argc, char* argv[])
                                             plane_n, prm.get<std::string>("cross_intv"),
                                             prm.get<std::string>("cross_origin"),
                                             run.out.run + "/" + prm.get<std::string>("cross_file"),
-                                            restarting ? run.out.checkpoints + "checkpoint.h5" : "");
+                                            restarting ? run.out.checkpoints + "checkpoint.h5" : "",
+                                            cross_filter ? prm.get<Uint>("filter_target") : 0);
 
   RunHooks hooks;
 
@@ -135,6 +140,13 @@ static int run(int argc, char* argv[])
     // Injection
     if (inject && it > 0 && it != injected_at && at_interval(it, inject_intv, dt) && t <= T_inject){
       mesh.inject();
+    }
+    // Thin at the planes before refining: a new node has no running max yet.
+    // A restart repeats its checkpoint's step, whose pass is done
+    if (cross_filter && it != injected_at && at_interval(it, filter_intv, dt)){
+      std::vector<bool> keep(mesh.edges.size(), true);
+      if (crossings->cross_filter(t, mesh.edges, ps, filter_gen, keep) > 0)
+        mesh.drop_edges(keep);
     }
     remesher.reshape(it, dumping);
     // Filtering
@@ -173,7 +185,7 @@ static int run(int argc, char* argv[])
     hooks.checkpoint = [&](H5::H5File& h5f){
       if (crossings)
         crossings->checkpoint(h5f, ps);
-      if (filter)
+      if (filter || cross_filter)
         write_generator(h5f, "filter_rng", filter_gen);
     };
 

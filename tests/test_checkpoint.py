@@ -38,10 +38,10 @@ BASE = ("mode=analytic init_mode=uniform_x x0=0 y0=0 z0=0 Nrw=21 Nrw_max=200000 
 
 # every dataset of this run's checkpoint, and the column count of each
 DATASETS = {"points": 3, "id": 1, "c": 1, "cell_id": 1,
-            "edges": 2, "dl0": 1, "edge_tau": 1, "edge_rho_prev": 1,
+            "edges": 2, "dl0": 1, "edge_tau": 1, "edge_rho_prev": 1, "edge_crossed": 1, "edge_w": 1,
             "face_edges": 3, "dA0": 1, "face_tau": 1, "face_rho_prev": 1,
             "positions_inj": 3, "edges_inj": 2, "dl0_inj": 1, "edge_tau_inj": 1,
-            "edge_rho_prev_inj": 1, "edges_inlet": 1, "nodes_inlet": 1}
+            "edge_rho_prev_inj": 1, "edge_crossed_inj": 1, "edge_w_inj": 1, "edges_inlet": 1, "nodes_inlet": 1}
 
 needs_partrac = needs(PARTRAC)
 needs_tracers = needs(TRACERS)
@@ -95,11 +95,11 @@ def test_a_run_leaves_one_whole_checkpoint_and_nothing_half_written(case):
     assert nf > 0, "the sheet has no faces: the test would not see them"
     for k in ("id", "c", "cell_id"):
         assert len(ck[k]) == n, k
-    for k in ("dl0", "edge_tau", "edge_rho_prev"):
+    for k in ("dl0", "edge_tau", "edge_rho_prev", "edge_crossed", "edge_w"):
         assert len(ck[k]) == ne, k
     for k in ("dA0", "face_tau", "face_rho_prev"):
         assert len(ck[k]) == nf, k
-    for k in ("dl0_inj", "edge_tau_inj", "edge_rho_prev_inj"):
+    for k in ("dl0_inj", "edge_tau_inj", "edge_rho_prev_inj", "edge_crossed_inj", "edge_w_inj"):
         assert len(ck[k]) == len(ck["edges_inj"]), k
     assert ck["edges"].max() < n and ck["face_edges"].max() < ne
     assert ck["edges_inj"].max() < len(ck["positions_inj"])

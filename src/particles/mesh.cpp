@@ -473,8 +473,6 @@ inline Uint strip_refinement(Connectivity& m,
     Uint jnode = edges[iedge].first[1];
     double ds0 = edges[iedge].second;
     double ds = ps.dist(inode, jnode);
-    double tau = edges[iedge].tau;
-    double rho_prev = edges[iedge].rho_prev;
     // Shorter where the strip bends
     const double ds_max_loc = ds_max*strip_scale(m, ps, curv, inode, jnode);
     if (ds > ds_max_loc && ps.has_space()){
@@ -486,7 +484,10 @@ inline Uint strip_refinement(Connectivity& m,
         edges[iedge].second = ds0/2;
         Uint new_iedge = edges.size();
 
-        edges.push_back({{new_inode, jnode}, ds0/2, tau, rho_prev});
+        // A copy of the parent: tau, rho_prev and cross_filter's fields too
+        EdgeType half = edges[iedge];
+        half.first = {new_inode, jnode};
+        edges.push_back(half);
         edge2faces.push_back({});
 
         node2edges.push_back({iedge, new_iedge});

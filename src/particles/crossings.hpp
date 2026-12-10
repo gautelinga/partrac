@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -39,6 +40,9 @@ enum class CrossingRecords { Edges, Points, Vectors };
 // fraction; rhohat too, renormalised. A new strip node starts from its seen
 // neighbours' mean, so an edge split across a plane can be lost or counted
 // twice. <file>.filter logs a strip's filtering: t, edges before, after.
+// With cross_filter a strip is thinned at the planes instead (cross_filter()):
+// weight and length then include the edge's weight, and the log holds t,
+// edges before, after, p, q.
 // A checkpoint holds the files' lengths and each node's running max (a strip
 // node's X too, a start its origin); a restart cuts the files to those lengths
 // and appends, as the run never stopped would. A missing or empty file starts
@@ -47,10 +51,13 @@ enum class CrossingRecords { Edges, Points, Vectors };
 class Crossings {
 public:
   // intv and origin: cross_intv and cross_origin; checkpoint: the
-  // checkpoint.h5 a restart resumes from, else empty
+  // checkpoint.h5 a restart resumes from, else empty; target: filter_target
+  // under cross_filter, else 0
   Crossings(ParticleSet& ps, const CrossingRecords records, const Vector3d& normal, const std::string& intv,
-            const std::string& origin, const std::string& path, const std::string& checkpoint)
-    : kind(records), n(normal), path(path), header(header_line(records, normal, intv, origin)) {
+            const std::string& origin, const std::string& path, const std::string& checkpoint,
+            const Uint target = 0)
+    : kind(records), n(normal), path(path), header(header_line(records, normal, intv, origin, target)),
+      target_(target) {
     if (kind == CrossingRecords::Vectors && ps.carries() != TransportElement::Vector)
       partrac::fail("crossings: line element records need the particles to carry one");
     Schedule sc;
@@ -66,6 +73,10 @@ public:
     if (from_start_ && kind == CrossingRecords::Edges)
       partrac::fail("cross_origin=start follows points and line elements: a strip's new nodes have no "
                     "start of their own");
+    if (target_ > 0 && kind != CrossingRecords::Edges)
+      partrac::fail("cross_filter thins a strip's edges: these crossings record points");
+    if (target_ > 0 && !uniform_)
+      partrac::fail("cross_filter needs planes k dn: cross_intv a bare number, not a schedule");
     max_ = ps.add_column();
     if (from_start_)
       for (Uint& c : o_cols_) c = ps.add_column();
@@ -129,11 +140,13 @@ public:
 
   // The file's text line
   static std::string header_line(const CrossingRecords records, const Vector3d& n, const std::string& intv,
-                                 const std::string& origin){
+                                 const std::string& origin, const Uint target){
     std::ostringstream os;
     os << "partrac crossings: float64 " << columns(records)
        << "; n = (" << n[0] << ", " << n[1] << ", " << n[2] << "), cross_intv = " << intv
        << ", cross_origin = " << origin;
+    if (target > 0)
+      os << ", cross_filter = " << target;
     return os.str();
   }
 
@@ -197,7 +210,8 @@ public:
           for (Uint q = 0; q < row.size(); ++q){
             const Uint e = row[flip ? 1 - q : q];
             const double dl = ps.dist(edges[e].first[0], edges[e].first[1]), dl0 = edges[e].second;
-            f.insert(f.end(), {ps.c(i), tk, std::log(dl / dl0), dl0 / 2, dl / 2, k});
+            const double w = edges[e].w;   // 1 but under cross_filter
+            f.insert(f.end(), {ps.c(i), tk, std::log(dl / dl0), w * dl0 / 2, w * dl / 2, k});
           }
           return;
         }
@@ -224,23 +238,87 @@ public:
     logged_ = skip_log_ = false;
   }
 
-  // A strip's filtering. A restart from a checkpoint written after its step's
-  // filtering repeats that step: the filtering, done, is not logged again
+  // Log a strip's filtering
   void filtered(const double t, const Uint before, const Uint after){
-    logged_ = true;
-    if (skip_log_)
-      return;
     std::ostringstream os;
-    os << t << " " << before << " " << after << "\n";
-    const std::string line = os.str();
-    flog.write(line.data(), line.size());
-    filter_bytes_ += line.size();
+    os << t << " " << before << " " << after;
+    log_filtering(os.str());
+  }
+
+  // cross_filter's pass, before refining. An edge's plane is floor(m/dn), m
+  // the lower running max of its nodes; the first pass only sets it. An edge
+  // that passed dk planes since survives with chance p^dk, p such that
+  // filter_target edges survive on average. If the edges that passed none
+  // already reach the target, p is the last pass's and every edge also
+  // survives with chance q. A survivor's weight is divided by its chance, so
+  // the records stay unbiased. Sets keep false for the dropped; returns how many
+  Uint cross_filter(const double t, EdgesType& edges, ParticleSet& ps, std::mt19937& gen,
+                    std::vector<bool>& keep){
+    const State st = state(ps);
+    const Uint E = edges.size();
+    std::vector<long> dk(E, 0);
+    std::vector<double> count(1, 0.);   // edges by dk, count[0] those with none
+    for (Uint e = 0; e < E; ++e){
+      const double a = st.max[edges[e].first[0]], b = st.max[edges[e].first[1]];
+      long& crossed = edges[e].crossed;
+      if (std::isnan(a) || std::isnan(b)){ count[0] += 1.; continue; }
+      const long k = static_cast<long>(std::floor(std::min(a, b) / dn));
+      if (crossed == std::numeric_limits<long>::min())
+        crossed = k;
+      if (k <= crossed){ count[0] += 1.; continue; }
+      dk[e] = k - crossed;
+      if (count.size() <= static_cast<std::size_t>(dk[e]))
+        count.resize(dk[e] + 1, 0.);
+      count[dk[e]] += 1.;
+    }
+    // Survivors on average, for p
+    const auto kept = [&](const double p){
+      double s = 0., pj = 1.;
+      for (const double c : count){ s += c * pj; pj *= p; }
+      return s;
+    };
+    const double T = static_cast<double>(target_);
+    double p = 1., q = 1.;
+    if (kept(1.) > T){
+      if (count[0] < T){
+        double lo = 0., hi = 1.;
+        for (int it = 0; it < 64; ++it){
+          const double mid = 0.5 * (lo + hi);
+          (kept(mid) > T ? hi : lo) = mid;
+        }
+        p = p_last_ = lo;
+      }
+      else {
+        p = p_last_;
+        q = T / kept(p);
+      }
+    }
+    Uint dropped = 0;
+    std::uniform_real_distribution<double> u(0., 1.);
+    for (Uint e = 0; e < E; ++e){
+      const double r = (dk[e] > 0 ? std::pow(p, static_cast<double>(dk[e])) : 1.) * q;
+      edges[e].crossed += dk[e];
+      if (r >= 1.)
+        continue;
+      if (u(gen) < r)
+        edges[e].w /= r;
+      else {
+        keep[e] = false;
+        ++dropped;
+      }
+    }
+    std::ostringstream os;
+    os << t << " " << E << " " << E - dropped;
+    os.precision(17);
+    os << " " << p << " " << q;
+    log_filtering(os.str());
+    return dropped;
   }
 
   // Into the checkpoint, the files flushed: the record file's, the filter
   // log's and the level list's lengths, whether this step's filtering is
-  // logged, the levels listed; by slot the running max of X, a strip node's
-  // X, a start
+  // logged, the levels listed, cross_filter's last p; by slot the running max
+  // of X, a strip node's X, a start
   void checkpoint(H5::H5File& h5f, const ParticleSet& ps){
     out.flush();
     for (std::ofstream* f : {&flog, &llog})
@@ -254,6 +332,9 @@ public:
     const hsize_t five = 5;
     h5f.createAttribute("crossings_bytes", H5::PredType::NATIVE_UINT64, H5::DataSpace(1, &five))
        .write(H5::PredType::NATIVE_UINT64, lengths);
+    if (target_ > 0)
+      h5f.createAttribute("cross_filter_p", H5::PredType::NATIVE_DOUBLE, H5::DataSpace(H5S_SCALAR))
+         .write(H5::PredType::NATIVE_DOUBLE, &p_last_);
     scalar2hdf5(h5f, "crossings_max", ps.column(max_), ps.N());
     if (kind == CrossingRecords::Edges)
       scalar2hdf5(h5f, "crossings_xn", ps.column(xn_), ps.N());
@@ -279,6 +360,8 @@ private:
   std::uint64_t levels_written_ = 0;   // levels in <file>.levels
   bool logged_ = false;     // a filtering since the last step
   bool skip_log_ = false;   // a restart's: its step's filtering logged
+  const Uint target_ = 0;   // cross_filter's filter_target; 0 off
+  double p_last_ = 1.;      // cross_filter's p of its last pass that thinned at the planes alone
   // ParticleSet columns: the running max of x.n, NaN for a node not seen yet;
   // before the step, x.n (edges), else the position, and w and rhohat (vectors)
   Uint max_ = 0, xn_ = 0, w0_ = 0;
@@ -321,6 +404,17 @@ private:
   // Its X now
   double level(const ParticleSet& ps, const State& st, const Uint i) const {
     return (ps.x(i) - origin(st, i)).dot(n);
+  }
+
+  // A line of the filter log. A restart from a checkpoint written after its
+  // step's filtering repeats that step: the filtering, done, is not logged again
+  void log_filtering(const std::string& line){
+    logged_ = true;
+    if (skip_log_)
+      return;
+    flog.write(line.data(), line.size());
+    flog.put('\n');
+    filter_bytes_ += line.size() + 1;
   }
 
   // The levels made since into <file>.levels, "k level" a line
@@ -412,7 +506,7 @@ private:
     std::uint64_t lengths[5] = {0, 0, 0, 0, 0};
     std::vector<double> m, xn;
     std::vector<Vector3d> o;
-    if (!read_state(checkpoint, ps.N(), lengths, m, xn, o))
+    if (!read_state(checkpoint, ps.N(), lengths, m, xn, o, p_last_))
       partrac::fail("crossings: the checkpoint holds no state of ", path,
                     "; move it away to start the records afresh");
     cut(path, lengths[0]);
@@ -438,7 +532,8 @@ private:
 
   // The state of these records in checkpoint, of N nodes; false if none
   bool read_state(const std::string& checkpoint, const Uint N, std::uint64_t* lengths,
-                  std::vector<double>& m, std::vector<double>& xn, std::vector<Vector3d>& o) const {
+                  std::vector<double>& m, std::vector<double>& xn, std::vector<Vector3d>& o,
+                  double& p_last) const {
     if (!std::ifstream(checkpoint))
       return false;
     try {
@@ -459,6 +554,8 @@ private:
         hdf52doubles(h5f, "crossings_xn", N, 1, xn);
       if (from_start_)
         hdf52vectors(h5f, "crossings_start", N, o);
+      if (target_ > 0)
+        h5f.openAttribute("cross_filter_p").read(H5::PredType::NATIVE_DOUBLE, &p_last);
     } catch (const H5::Exception&){
       partrac::fail("crossings: cannot read the state in ", checkpoint);
     }

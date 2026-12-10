@@ -28,9 +28,9 @@ inline partrac::Schema partrac_schema(){
   s.require_if<double>("filter_intv", 0.0,
                        [](const partrac::Params& p){
                          return p.get<std::string>("exit_plane") != "none" ||
-                                p.get<bool>("filter");
+                                p.get<bool>("filter") || p.get<bool>("cross_filter");
                        },
-                       "exit_plane or filter is set", "filter interval");
+                       "exit_plane, filter or cross_filter is set", "filter interval");
   s.require_if<double>("inject_intv", 0.0,
                        [](const partrac::Params& p){ return p.get<bool>("inject"); },
                        "inject is set", "injection interval");
@@ -49,6 +49,7 @@ inline partrac::Schema partrac_schema(){
   s.opt<bool>("refine", false, "refine the mesh");
   s.opt<bool>("coarsen", false, "coarsen the mesh");
   s.opt<bool>("filter", false, "filter a strip's edges");
+  s.opt<bool>("cross_filter", false, "thin a strip at the crossing planes, to filter_target edges");
   s.opt<bool>("inject_edges", true, "inject edges too");
   s.opt<bool>("frozen_fields", false, "freeze the velocity field");
   s.opt<bool>("cut_if_stuck", true, "cut edges that get stuck");
@@ -63,6 +64,23 @@ inline partrac::Schema partrac_schema(){
             return !(p.get<bool>("inject") && p.get<bool>("filter"));
           },
           "cannot inject and filter at the same time");
+  // cross_filter weighs each edge: nothing else may drop, merge or add edges
+  s.check([](const partrac::Params& p){ return !p.get<bool>("cross_filter") || !p.get<bool>("filter"); },
+          "choose one of cross_filter and filter");
+  s.check([](const partrac::Params& p){ return !p.get<bool>("cross_filter") || crossings_on(p); },
+          "cross_filter thins at the crossing planes: set cross_intv");
+  s.check([](const partrac::Params& p){
+            Schedule sc;
+            return !p.get<bool>("cross_filter") || parse_schedule(p.get<std::string>("cross_intv"), sc) ||
+                   sc.plain();
+          },
+          "cross_filter needs planes k dn: cross_intv a bare number, not a schedule");
+  s.check([](const partrac::Params& p){ return !p.get<bool>("cross_filter") || p.get<Uint>("filter_target") > 0; },
+          "cross_filter needs filter_target above 0");
+  s.check([](const partrac::Params& p){ return !p.get<bool>("cross_filter") || !p.get<bool>("coarsen"); },
+          "coarsen is incompatible with cross_filter");
+  s.check([](const partrac::Params& p){ return !p.get<bool>("cross_filter") || !p.get<bool>("inject"); },
+          "inject is incompatible with cross_filter");
   // One normal: exit_plane=x|y|z, or cross_n
   s.check([](const partrac::Params& p){
             const std::string e = p.get<std::string>("exit_plane");

@@ -1,6 +1,7 @@
 #ifndef __TYPEDEFS_HPP
 #define __TYPEDEFS_HPP
 
+#include <limits>
 #include <vector>
 #include <array>
 #include <map>
@@ -20,6 +21,9 @@ public:
     double second;
     double tau = 0.0;
     double rho_prev = 1.0;
+    // cross_filter (crossings.hpp)
+    long crossed = std::numeric_limits<long>::min();   // last plane thinned at; min before the first pass
+    double w = 1.0;                                     // weight: 1 over the chance to survive
 };
 
 class FaceType {

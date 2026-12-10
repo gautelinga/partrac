@@ -14,7 +14,7 @@ import pytest
 from dumps import all_dumps
 from paths import REPO, app, needs
 from runs import (checkpoint_folder, continuous_and_resumed, copy_example, kill_after_checkpoint, run_app,
-                  same_dumps)
+                  read_stats, same_dumps, checkpoint_file)
 
 PARTRAC = app("partrac")
 TRACERS = app("tracers")
@@ -397,19 +397,30 @@ KILLED = {
                          "Nrw_max=200000 ds_max=0.01 ds_min=1e-9 refine=true refine_intv=0.02 filter=true "
                          "filter_target=150 filter_intv=0.1 T=4 checkpoint_intv=0.1 cross_n=0.2,0.1,-1 "
                          "cross_intv=0.02", 1.0),
+    "cross-filtered strip": (PARTRAC, ABC, "mode=analytic init_mode=strip_x La=1 x0=5 y0=5 z0=5 Nrw=101 "
+                             "Nrw_max=200000 ds_max=0.01 ds_min=1e-9 refine=true refine_intv=0.02 "
+                             "cross_filter=true filter_target=150 filter_intv=0.1 T=8 checkpoint_intv=0.1 "
+                             "cross_n=0.2,0.1,-1 cross_intv=0.02", 0.5),
     "filtered strip": (PARTRAC, POISEUILLE, "mode=analytic init_mode=strip_x La=0.5 x0=0 y0=0 z0=0 Nrw=51 "
                        "Nrw_max=2000 ds_max=1e9 ds_min=1e-9 filter=true filter_target=20 filter_intv=0.05 "
                        "T=40 checkpoint_intv=0.1 cross_n=z cross_intv=0.001", 1.0),
 }
 
 
-def kill_past(binary, params, args, t_kill):
+def kill_past(binary, params, args, t_kill, edges_above=0):
     """kill_after_checkpoint once the record file runs past the bytes the
-    checkpoint counted; then the file cut within a record, as a kill mid-write
-    leaves it. Returns the checkpoint's crossings_bytes."""
+    checkpoint counted, and its checkpoint holds more than edges_above edges;
+    then the file cut within a record, as a kill mid-write leaves it. Returns
+    the checkpoint's crossings_bytes."""
     def past(attrs):
         files = list(params.parent.rglob("crossings.bin"))
-        return bool(files) and files[0].stat().st_size > attrs["crossings_bytes"][0]
+        if not files or files[0].stat().st_size <= attrs["crossings_bytes"][0]:
+            return False
+        if edges_above:
+            h5py = pytest.importorskip("h5py")
+            with h5py.File(checkpoint_file(params.parent), "r") as h:
+                return len(h["edges"]) > edges_above
+        return True
     attrs = kill_after_checkpoint(binary, params, args, t_kill, past)
     with open(next(params.parent.rglob("crossings.bin")), "ab") as f:
         f.write(b"torn record")
@@ -431,7 +442,8 @@ def test_a_run_killed_and_resumed_records_what_the_run_never_stopped_does(tmp_pa
     cont = copy_example(example, tmp_path / "cont")
     run_app(binary, cont, args)
     killed = copy_example(example, tmp_path / "killed")
-    lengths = kill_past(binary, killed, args, t_kill)
+    # A cross-filtered strip killed above its target: a pass repeated on restart would thin it again
+    lengths = kill_past(binary, killed, args, t_kill, 150 if case == "cross-filtered strip" else 0)
     resume = checkpoint_folder(killed.parent)
     if "ABC" in example:
         h5py = pytest.importorskip("h5py")
@@ -440,9 +452,9 @@ def test_a_run_killed_and_resumed_records_what_the_run_never_stopped_does(tmp_pa
             o = h["crossings_start"][()] if "start" in case else 0.
             behind = h["crossings_max"][:, 0] - (h["points"][()] - o) @ (n / np.linalg.norm(n))
         assert (behind > 0.02).sum() > 10
-    if case == "filtered strip":
+    if case in ("filtered strip", "cross-filtered strip"):
         assert lengths[2] == 1      # checkpointed after its step's filtering
-    if case == "refiltered strip":
+    if case in ("refiltered strip", "cross-filtered strip"):
         log = np.loadtxt(next(cont.parent.rglob("crossings.bin.filter")), ndmin=2)
         assert ((log[:, 0] > 2 * t_kill) & (log[:, 1] > log[:, 2])).sum() > 5
     run_app(binary, killed, args, "restart_folder=%s" % resume)
@@ -454,3 +466,100 @@ def test_a_run_killed_and_resumed_records_what_the_run_never_stopped_does(tmp_pa
         if a:
             assert a[0].read_bytes() == b[0].read_bytes(), name
     assert len(read_records(cont.parent)["t"]) > 1000
+
+
+# --- cross_filter: thinning at the planes ------------------------------------------
+
+LINEAR = os.path.join(REPO, "data_example", "linear_flow", "expr_params.dat")
+# A refining strip in plane Poiseuille, from below the planes z = 0
+REFINING = ["T=0.5", "La=1.6", "Nrw=161", "z0=-0.12", "cross_n=z", "cross_intv=0.05", "refine=true",
+            "refine_intv=0.01", "ds_max=0.0103", "filter_intv=0.01"]
+
+
+def body(d):
+    """The record file under d after its text line."""
+    return next(d.rglob("crossings.bin")).read_bytes().split(b"\n", 1)[1]
+
+
+@needs(PARTRAC)
+def test_a_cross_filter_that_need_not_thin_changes_no_record(tmp_path):
+    """With a target above the edge count nothing is drawn: the records (after
+    the text line, which names the target) and the statistics are those of a
+    run without cross_filter, and every pass logs no drop. Each edge's plane is
+    the last both its nodes passed, or one less if they passed it since the
+    last pass; from below z = 0 the planes are negative. Statistics to 1e-12:
+    x_mean, a parallel sum near 0, differs in its last bits between two runs."""
+    h5py = pytest.importorskip("h5py")
+    run(PARTRAC, tmp_path / "off", BASE, REFINING)
+    run(PARTRAC, tmp_path / "on", BASE, REFINING + ["cross_filter=true", "filter_target=1000000"])
+    head = next((tmp_path / "on").rglob("crossings.bin")).read_bytes().split(b"\n", 1)[0]
+    assert head.endswith(b", cross_filter = 1000000")
+    assert body(tmp_path / "off") == body(tmp_path / "on") and len(body(tmp_path / "on")) > 1000
+    a, b = read_stats(tmp_path / "off"), read_stats(tmp_path / "on")
+    assert list(a) == list(b) and all(np.allclose(a[c], b[c], rtol=1e-12, atol=1e-12) for c in a)
+    log = np.loadtxt(next((tmp_path / "on").rglob("crossings.bin.filter")), ndmin=2)
+    assert len(log) == 51 and (log[:, 1] == log[:, 2]).all() and (log[:, 3:] == 1).all()
+    with h5py.File(checkpoint_folder(tmp_path / "on") / "Checkpoints" / "checkpoint.h5", "r") as h:
+        m, edges, crossed = h["crossings_max"][:, 0], h["edges"][()], h["edge_crossed"][:, 0]
+    k = np.floor(np.minimum(m[edges[:, 0]], m[edges[:, 1]]) / 0.05)
+    assert len(edges) > 250 and crossed.min() >= -3
+    assert set(k - crossed) <= {0, 1}
+
+
+@needs(PARTRAC)
+def test_cross_filtered_records_weigh_what_the_unthinned_line_records(tmp_path):
+    """In u = (2x, 0, x) a strip stays straight, so a new node lands on the line
+    with or without its neighbours, and thinning changes no surviving edge.
+    Thinned to 80 edges, at the planes (p < 1) and, when a refinement doubles
+    the strip at once, all over (q < 1). Over 160 seeds the mean length and
+    weight at each plane are the unthinned run's (chi-squared, p > 0.001)."""
+    flow = tmp_path / "flow" / "expr_params.dat"
+    flow.parent.mkdir()
+    flow.write_text(open(LINEAR).read().replace("Axx=1.0", "Axx=2.0").replace("Ayy=-1.0", "Azx=1.0"))
+    args = BASE + ["T=1.1", "La=0.1", "x0=0.01", "Nrw_max=100000", "cross_n=z", "cross_intv=0.01", "refine=true",
+                   "refine_intv=0.01", "ds_max=0.0021", "filter_intv=0.02"]
+    run_app(PARTRAC, copy_example(str(flow), tmp_path / "off"), args)
+    a = read_records(tmp_path / "off")
+    planes = np.arange(1, 21)
+    per_plane = lambda r, c: np.array([r[c][r["k"] == k].sum() for k in planes])
+    seeds, thinned = [], np.zeros(2)
+    for s in range(1, 161):
+        d = tmp_path / ("s%d" % s)
+        run_app(PARTRAC, copy_example(str(flow), d), args, ["cross_filter=true", "filter_target=80", "seed=%d" % s])
+        r = read_records(d)
+        seeds.append([per_plane(r, "length"), per_plane(r, "weight")])
+        log = np.loadtxt(next(d.rglob("crossings.bin.filter")), ndmin=2)
+        thinned += (log[:, 3:5] < 1).sum(0)
+    seeds = np.array(seeds)
+    assert (thinned > 300).all(), thinned     # passes with p < 1, and with q < 1
+    for j, column in enumerate(("length", "weight")):
+        x = seeds[:, j]
+        z = (x.mean(0) - per_plane(a, column)) / (x.std(0, ddof=1) / np.sqrt(len(x)))
+        assert (z ** 2).sum() < 45.3, (column, z)     # chi-squared, 20 planes, p = 0.001
+
+
+@needs(PARTRAC)
+@pytest.mark.parametrize("args, message", [
+    (["filter=true", "filter_intv=0.1"], "choose one of cross_filter and filter"),
+    (["cross_intv=0"], "cross_filter thins at the crossing planes: set cross_intv"),
+    (["filter_target=0"], "cross_filter needs filter_target above 0"),
+    (["coarsen=true"], "coarsen is incompatible with cross_filter"),
+    (["inject=true", "inject_intv=0.1"], "inject is incompatible with cross_filter"),
+    (["cross_intv=0.05:0.5,log10:3,0.2"], "cross_filter needs planes k dn"),
+], ids=["filter", "no planes", "no target", "coarsen", "inject", "schedule"])
+def test_cross_filter_refuses_what_it_cannot_weigh(tmp_path, args, message):
+    """--check refuses cross_filter with filter, without planes, with no target,
+    with coarsening or injection, and with the planes of a schedule."""
+    r = run(PARTRAC, tmp_path, BASE, ["T=0.1", "--check", "cross_n=z", "cross_intv=0.1", "cross_filter=true",
+                                      "filter_target=20", "filter_intv=0.05"] + args, check=False)
+    assert r.returncode != 0 and message in r.stdout + r.stderr
+
+
+@needs(PARTRAC)
+def test_cross_filter_refuses_points(tmp_path):
+    """cross_filter needs edges: points are refused, by --check too."""
+    for check in (["--check"], []):
+        r = run(PARTRAC, tmp_path / str(len(check)), BASE,
+                check + ["T=0.1", "init_mode=points_xy", "init_weight=uniform", "Nrw=40", "Nrw_max=40", "cross_n=z",
+                         "cross_intv=0.1", "cross_filter=true", "filter_target=20", "filter_intv=0.05"], check=False)
+        assert r.returncode != 0 and "cross_filter thins a strip's edges" in r.stdout + r.stderr

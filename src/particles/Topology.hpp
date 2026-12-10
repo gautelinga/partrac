@@ -46,6 +46,8 @@ public:
   Uint coarsen(const bool full);
   // A strip thinned to filter_target edges, dropped at random by gen
   bool filter(std::mt19937& gen);
+  // Drop the edges whose keep is false, and the nodes left without an edge
+  void drop_edges(std::vector<bool>& keep);
   Uint remove_beyond(const Vector3d& n, const double Ln);   // x.n > Ln
   Uint inject();
   void compute_interior();

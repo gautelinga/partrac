@@ -100,6 +100,8 @@ A dolfin case's `dolfin_params.dat` names its elements with `velocity_space`, `p
 ### Crossing records
 `cross_n` and `cross_intv` record when each point first passes a set of parallel planes, in `crossings.bin`. `cross_n` is the planes' normal and `cross_intv` their spacing: a number, or a schedule as for `dump_intv`, read as distance. The planes are fixed in space (`cross_origin=x,y,z`, `0,0,0` by default), or measured from each point's own start with `cross_origin=start`. The file's first line names its columns; a schedule's planes are listed in `crossings.bin.levels`.
 
+`cross_filter=true` thins a strip at the planes to about `filter_target` edges, every `filter_intv`. An edge that passed dk planes since the last pass survives with chance p^dk; if the edges that passed none already reach the target, every edge also survives with chance q. A survivor's weight is divided by its chance and included in its records' `weight` and `length`, so the sums at each plane are unbiased. `crossings.bin.filter` logs t, the edges before and after, p and q. `cross_intv` must be a number, not a schedule; `filter`, coarsening and injection are refused.
+
 ### Near no-slip walls
 `wall_upgrade=true` raises the order of the velocity next to no-slip walls; it is on by default for `xdmftet`, `xdmftriangle` and `openfoam`.
 

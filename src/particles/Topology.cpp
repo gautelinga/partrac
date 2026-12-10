@@ -233,6 +233,13 @@ bool Topology::filter(std::mt19937& gen){
   return changed;
 }
 
+void Topology::drop_edges(std::vector<bool>& keep){
+  std::vector<bool> no_faces(faces.size(), true);
+  std::vector<bool> node_isactive(ps.N(), true);
+  remove_inactive(*this, no_faces, keep, node_isactive, ps);
+  check_topology();
+}
+
 Uint Topology::remove_beyond(const Vector3d& n, const double Ln){
   std::vector<bool> node_isactive(ps.N(), true);
   Uint count = 0;
@@ -283,18 +290,22 @@ static void check_list(const std::string& file, const std::string& name, const s
 static void write_edges(H5::H5File& h5f, const EdgesType& edges, const std::string& suffix){
   const Uint n = edges.size();
   std::vector<Uint> nodes(2*n);
-  std::vector<double> dl0(n), tau(n), rho_prev(n);
+  std::vector<double> dl0(n), tau(n), rho_prev(n), crossed(n), w(n);
   for (Uint i = 0; i < n; ++i){
     nodes[2*i] = edges[i].first[0];
     nodes[2*i+1] = edges[i].first[1];
     dl0[i] = edges[i].second;
     tau[i] = edges[i].tau;
     rho_prev[i] = edges[i].rho_prev;
+    crossed[i] = static_cast<double>(edges[i].crossed);   // exact: unset is -2^63
+    w[i] = edges[i].w;
   }
   ulong2hdf5(h5f, "edges" + suffix, nodes, n, 2);
   scalar2hdf5(h5f, "dl0" + suffix, dl0, n);
   scalar2hdf5(h5f, "edge_tau" + suffix, tau, n);
   scalar2hdf5(h5f, "edge_rho_prev" + suffix, rho_prev, n);
+  scalar2hdf5(h5f, "edge_crossed" + suffix, crossed, n);
+  scalar2hdf5(h5f, "edge_w" + suffix, w, n);
 }
 
 static void read_edges(const H5::H5File& h5f, EdgesType& edges, const std::string& suffix, const Uint n_nodes){
@@ -307,6 +318,16 @@ static void read_edges(const H5::H5File& h5f, EdgesType& edges, const std::strin
   hdf52doubles(h5f, "edge_rho_prev" + suffix, n, 1, rho_prev);
   for (Uint i = 0; i < n; ++i)
     edges.push_back({{nodes[2*i], nodes[2*i+1]}, dl0[i], tau[i], rho_prev[i]});
+  // An older checkpoint has none: the defaults
+  if (H5Lexists(h5f.getId(), ("edge_crossed" + suffix).c_str(), H5P_DEFAULT) > 0){
+    std::vector<double> crossed, w;
+    hdf52doubles(h5f, "edge_crossed" + suffix, n, 1, crossed);
+    hdf52doubles(h5f, "edge_w" + suffix, n, 1, w);
+    for (Uint i = 0; i < n; ++i){
+      edges[edges.size() - n + i].crossed = static_cast<long>(crossed[i]);
+      edges[edges.size() - n + i].w = w[i];
+    }
+  }
   check_edges(h5f.getFileName(), "edges" + suffix, edges, n_nodes);
 }
 
